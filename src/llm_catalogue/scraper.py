@@ -8,6 +8,11 @@ extra scraping deps and run this module directly to refresh the bundled data::
     pip install -e ".[scraper]"
     python -m llm_catalogue.scraper            # rebuild the registry
     python -m llm_catalogue.scraper --check    # CI: did any provider's page change?
+    python -m llm_catalogue.scraper -v         # add URLs fetched and tracebacks
+    python -m llm_catalogue.scraper -q         # only report failures
+
+Progress and failures are logged to stderr (see :func:`_configure_logging`),
+leaving stdout clean for redirection.
 
 Providers publish pricing as prose for humans, so every parser here is a
 guess about a page that will eventually be redesigned without warning. Two
@@ -37,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import re
 import sys
 from dataclasses import dataclass
@@ -46,6 +52,12 @@ from typing import Callable, Dict, Iterable, List, Optional
 
 from llm_catalogue.catalogue import SCHEMA_VERSION
 from llm_catalogue.models import AIModel, FreeTierPolicy, ModelStatus, TieredPricing, TokenPricing, Vendor
+
+#: Progress and failure reporting for a scrape run. :func:`main` configures
+#: handlers for it (``-v`` for debug, ``-q`` for warnings only); importing
+#: this module and calling :func:`scrape_provider` yourself configures
+#: nothing, the same as the rest of the package.
+logger = logging.getLogger(__name__)
 
 GEMINI_URL = "https://ai.google.dev/gemini-api/docs/pricing.md.txt"
 ANTHROPIC_URL = "https://platform.claude.com/docs/en/about-claude/pricing.md"
@@ -702,14 +714,17 @@ def load_existing(path: Path = REGISTRY_PATH) -> List[AIModel]:
     """
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        logger.debug("No existing registry to carry forward from %s: %s", path, exc)
         return []
     models = []
     for entry in data.get("models", []):
         try:
             models.append(AIModel.from_dict(entry))
-        except ValueError:
+        except ValueError as exc:
+            logger.debug("Skipping unreadable entry in the existing registry: %s", exc)
             continue
+    logger.debug("Loaded %d existing models from %s", len(models), path)
     return models
 
 
@@ -726,8 +741,10 @@ def fetch(url: str, timeout: float = 15.0) -> str:
             "The scraper needs the 'requests' package: pip install -e '.[scraper]'"
         ) from exc
 
+    logger.debug("GET %s (timeout %.1fs)", url, timeout)
     response = requests.get(url, timeout=timeout, headers={"User-Agent": "llm-catalogue-scraper"})
     response.raise_for_status()
+    logger.debug("GET %s -> %s, %d bytes", url, response.status_code, len(response.text))
     return response.text
 
 
@@ -747,9 +764,11 @@ def scrape_provider(provider: Provider, previous: List[AIModel], timeout: float 
         ``models`` is ``previous`` (carried forward, never silently
         dropped) and ``error`` describes what went wrong.
     """
+    logger.debug("Scraping %s from %s (%d existing models)", provider.label, provider.url, len(previous))
     try:
         models = provider.parse(fetch(provider.url, timeout=timeout))
     except Exception as exc:  # noqa: BLE001 -- one provider's outage isn't the run's
+        logger.debug("%s raised during fetch/parse", provider.label, exc_info=True)
         return previous, f"{type(exc).__name__}: {exc}"
 
     if previous and len(models) < len(previous) * REGRESSION_THRESHOLD:
@@ -759,6 +778,44 @@ def scrape_provider(provider: Provider, previous: List[AIModel], timeout: float 
             f"--allow-partial if {provider.label} really did retire that many models."
         )
     return models, None
+
+
+#: Name given to the stderr handler :func:`_configure_logging` installs, so a
+#: second call replaces it instead of adding another.
+_CLI_HANDLER_NAME = "llm-catalogue-scraper-cli"
+
+
+def _configure_logging(verbose: bool = False, quiet: bool = False) -> None:
+    """Points the scraper's log records at stderr for a command-line run.
+
+    Only applies to running this module as a program -- the library side of
+    the package never configures logging. Keeping the output on stderr
+    leaves stdout free to be redirected (e.g. ``--output /dev/stdout``)
+    without progress lines landing in the registry.
+
+    Args:
+        verbose: Include DEBUG records (URLs fetched, per-entry skips,
+            tracebacks for a provider that raised).
+        quiet: Only WARNING and worse, i.e. just what failed.
+    """
+    level = logging.DEBUG if verbose else logging.WARNING if quiet else logging.INFO
+    handler = logging.StreamHandler(sys.stderr)
+    handler.set_name(_CLI_HANDLER_NAME)
+    handler.setFormatter(
+        logging.Formatter("%(levelname)s %(name)s: %(message)s" if verbose else "%(message)s")
+    )
+    package_logger = logging.getLogger("llm_catalogue")
+    # Drop the NullHandler the package installs, and any handler left by an
+    # earlier call, so calling main() more than once in a process (tests do)
+    # doesn't print every line twice.
+    package_logger.handlers = [
+        h
+        for h in package_logger.handlers
+        if not isinstance(h, logging.NullHandler) and h.get_name() != _CLI_HANDLER_NAME
+    ]
+    package_logger.addHandler(handler)
+    package_logger.setLevel(level)
+    package_logger.propagate = False
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -793,7 +850,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     parser.add_argument("--output", type=Path, default=REGISTRY_PATH, help="Where to write the registry.")
     parser.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout in seconds.")
+    verbosity = parser.add_mutually_exclusive_group()
+    verbosity.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Log every URL fetched, entry skipped, and traceback for a provider that raised.",
+    )
+    verbosity.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Only log failures, not per-provider progress.",
+    )
     args = parser.parse_args(argv)
+    _configure_logging(verbose=args.verbose, quiet=args.quiet)
 
     existing = load_existing(args.output)
     selected = [p for key, p in PROVIDERS.items() if not args.only or key in args.only]
@@ -809,33 +880,35 @@ def main(argv: Optional[List[str]] = None) -> int:
         models.extend(parsed)
         if error:
             failures[provider.label] = error
-            print(f"{provider.label}: FAILED -- {error}", file=sys.stderr)
+            logger.error("%s: FAILED -- %s", provider.label, error)
             if previous:
-                print(f"{provider.label}: keeping {len(previous)} existing models", file=sys.stderr)
+                logger.warning("%s: keeping %d existing models", provider.label, len(previous))
         else:
             delta = len(parsed) - len(previous)
             change = f" ({delta:+d})" if previous and delta else ""
-            print(f"{provider.label}: parsed {len(parsed)} models{change}")
+            logger.info("%s: parsed %d models%s", provider.label, len(parsed), change)
 
     # Vendors not scraped in this run (--only, or a provider removed from the
     # code) keep whatever the registry already had for them.
     models.extend(m for m in existing if m.vendor not in scraped_vendors)
 
     if args.check:
-        print(f"Checked {len(selected)} providers, {len(failures)} failing.")
+        log = logger.error if failures else logger.info
+        log("Checked %d providers, %d failing.", len(selected), len(failures))
         return 1 if failures else 0
 
     if failures and not args.allow_partial:
-        print(
-            f"\nRefusing to write {args.output}: {len(failures)} provider(s) failed to parse. "
-            "Fix the parser, or re-run with --allow-partial to keep their existing entries.",
-            file=sys.stderr,
+        logger.error(
+            "Refusing to write %s: %d provider(s) failed to parse. Fix the parser, or re-run "
+            "with --allow-partial to keep their existing entries.",
+            args.output,
+            len(failures),
         )
         return 1
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(build_registry(models), indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {len(models)} models to {args.output}")
+    logger.info("Wrote %d models to %s", len(models), args.output)
     return 1 if failures else 0
 
 

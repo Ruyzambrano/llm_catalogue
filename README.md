@@ -98,6 +98,36 @@ check that only becomes an actual HTTP request once the 1-hour TTL
 timeout, bad response) it leaves the currently loaded data untouched and
 returns `False`.
 
+## Logging
+
+The failure modes above are deliberately quiet: a failed `refresh()` returns
+`False`, an unparseable model entry is skipped, a corrupt cache falls back to
+the bundled copy. Quiet is right for a library, but it shouldn't mean
+invisible -- all of it is reported on the `llm_catalogue` logger instead.
+
+The package configures nothing and attaches a `NullHandler`, so you see
+nothing until your application sets logging up:
+
+```python
+import logging
+
+logging.basicConfig(level=logging.INFO)
+
+# Loading details -- which registry won, what was skipped and why
+logging.getLogger("llm_catalogue").setLevel(logging.DEBUG)
+```
+
+| Level | What it carries |
+| --- | --- |
+| `INFO` | Successful refreshes: where from, how many models, `updated_at`. |
+| `WARNING` | The degraded cases that still return normally -- a refresh that failed and left the old data in place, registry entries skipped, a cache that couldn't be written, a `schema_version` newer than this release. |
+| `DEBUG` | Load-path detail: each registry file read, cache hits and TTL, unknown vendors/statuses minted from the data, per-entry parse failures. |
+
+If a `Catalog` is holding data you didn't expect, `DEBUG` on
+`llm_catalogue.catalogue` says exactly which file it chose and why.
+`Catalog.load_errors` remains available for the same information as data
+rather than as log records.
+
 ## Handling provider changes
 
 Providers add models, retire them, rename tiers, reorder pricing tables and
@@ -253,7 +283,11 @@ Refresh the bundled pricing data from each provider's live docs:
 ```bash
 pip install -e ".[scraper]"
 python -m llm_catalogue.scraper
+python -m llm_catalogue.scraper -v    # every URL fetched, plus tracebacks
+python -m llm_catalogue.scraper -q    # only what failed
 ```
+
+Progress goes to stderr, so stdout stays free for redirection.
 
 This overwrites `src/llm_catalogue/data/registry.json` from:
 
