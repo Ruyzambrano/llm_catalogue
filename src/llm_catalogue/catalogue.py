@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import time
 import urllib.error
@@ -31,6 +32,11 @@ from typing import Any, Dict, List, Optional, Union
 
 from ._version import __version__
 from .models import AIModel, Vendor, _as_int
+
+#: Module logger. The package attaches a :class:`logging.NullHandler` to the
+#: ``llm_catalogue`` logger, so these records are silent until an application
+#: configures logging -- see the "Logging" section of the README.
+logger = logging.getLogger(__name__)
 
 #: Highest ``schema_version`` of registry.json this release can read. A
 #: registry declaring a higher one is assumed to have changed in a way this
@@ -120,11 +126,17 @@ def parse_registry(data: Any, strict: bool = False) -> RegistryData:
             "'pip install -U llm-catalogue'."
         )
         if strict:
+            logger.error("Rejecting registry: %s", message)
             raise IncompatibleRegistryError(message)
+        logger.warning(message)
         warnings.warn(message, RuntimeWarning, stacklevel=2)
 
     raw_models = data.get("models")
     if not isinstance(raw_models, list):
+        logger.warning(
+            "Registry has no 'models' list (found %s); loading it as empty.",
+            type(raw_models).__name__,
+        )
         raw_models = []
 
     models: List[AIModel] = []
@@ -133,10 +145,25 @@ def parse_registry(data: Any, strict: bool = False) -> RegistryData:
         try:
             models.append(AIModel.from_dict(entry))
         except Exception as exc:  # noqa: BLE001 -- one bad row must not sink the rest
+            logger.debug("Skipping unparseable registry entry models[%d]: %s", index, exc)
             errors.append(f"models[{index}]: {exc}")
+
+    if errors:
+        logger.warning(
+            "Skipped %d of %d registry entries that failed to parse; see Catalog.load_errors.",
+            len(errors),
+            len(raw_models),
+        )
 
     extra = {k: v for k, v in data.items() if k not in {"updated_at", "schema_version", "models"}}
     updated_at = data.get("updated_at")
+    logger.debug(
+        "Parsed registry: %d models, %d errors, schema_version=%s, updated_at=%s",
+        len(models),
+        len(errors),
+        version,
+        updated_at,
+    )
     return RegistryData(
         updated_at=updated_at if isinstance(updated_at, str) else None,
         schema_version=version,
@@ -267,9 +294,12 @@ class Catalog:
         package from starting.
         """
         try:
-            return parse_registry(json.loads(Path(path).read_text(encoding="utf-8")))
-        except (OSError, ValueError):
+            parsed = parse_registry(json.loads(Path(path).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            logger.debug("No usable registry at %s: %s", path, exc)
             return None
+        logger.debug("Read %d models from %s", len(parsed.models), path)
+        return parsed
 
     @staticmethod
     def _is_newer(candidate: Optional[RegistryData], current: Optional[RegistryData]) -> bool:
@@ -300,10 +330,19 @@ class Catalog:
         if chosen is None:
             chosen = cached or bundled
         if chosen is None:
+            logger.error(
+                "No readable registry: bundled=%s cached=%s", BUNDLED_REGISTRY_PATH, self._cache_file()
+            )
             raise FileNotFoundError(
                 f"No readable registry found at {BUNDLED_REGISTRY_PATH} or {self._cache_file()}. "
                 "The package install looks incomplete; try reinstalling llm-catalogue."
             )
+        logger.debug(
+            "Loaded %s registry (cached=%s, bundled=%s)",
+            "cached" if chosen is cached else "bundled",
+            cached.updated_at if cached else None,
+            bundled.updated_at if bundled else None,
+        )
         self._apply(chosen)
 
     def _load_path(self, path: Path, required: bool = False) -> None:
@@ -316,7 +355,9 @@ class Catalog:
         parsed = self._read(path)
         if parsed is None:
             if required:
+                logger.error("Could not read the requested registry at %s", path)
                 raise ValueError(f"Could not read a registry from {path}")
+            logger.warning("Ignoring unreadable registry at %s; keeping the loaded data.", path)
             return
         self._apply(parsed)
 
@@ -329,6 +370,13 @@ class Catalog:
 
     def _apply(self, parsed: RegistryData) -> None:
         """Swaps in a parsed registry as this Catalog's data."""
+        logger.debug(
+            "Applying registry: %d models (updated_at=%s, schema_version=%s, errors=%d)",
+            len(parsed.models),
+            parsed.updated_at,
+            parsed.schema_version,
+            len(parsed.errors),
+        )
         self.updated_at = parsed.updated_at
         self.schema_version = parsed.schema_version
         self.load_errors = parsed.errors
@@ -362,9 +410,16 @@ class Catalog:
             if age < self.cache_ttl_seconds:
                 cached = self._read(cache_file)
                 if cached is not None:
+                    logger.debug(
+                        "Serving registry from cache %s (age %.0fs < ttl %ss); no fetch.",
+                        cache_file,
+                        age,
+                        self.cache_ttl_seconds,
+                    )
                     self._apply(cached)
                     return True
 
+        logger.debug("Fetching registry from %s (timeout %.1fs)", self.registry_url, timeout)
         try:
             request = urllib.request.Request(
                 self.registry_url,
@@ -373,18 +428,45 @@ class Catalog:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read().decode("utf-8")
             parsed = parse_registry(json.loads(raw), strict=True)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, ValueError, UnicodeDecodeError):
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+            OSError,
+            ValueError,
+            UnicodeDecodeError,
+        ) as exc:
+            logger.warning(
+                "Registry refresh from %s failed (%s: %s); keeping the %d models already loaded.",
+                self.registry_url,
+                type(exc).__name__,
+                exc,
+                len(self._models),
+            )
             return False
 
         if not parsed.models:
+            logger.warning(
+                "Registry refresh from %s returned no usable models; discarding it and keeping "
+                "the %d models already loaded.",
+                self.registry_url,
+                len(self._models),
+            )
             return False
 
         try:
             cache_file.parent.mkdir(parents=True, exist_ok=True)
             cache_file.write_text(raw, encoding="utf-8")
-        except OSError:
-            pass  # A read-only or full disk shouldn't stop us using the data we just fetched.
+        except OSError as exc:
+            # A read-only or full disk shouldn't stop us using the data we just fetched.
+            logger.warning("Could not cache the refreshed registry at %s: %s", cache_file, exc)
 
+        logger.info(
+            "Refreshed registry from %s: %d models (updated_at=%s)",
+            self.registry_url,
+            len(parsed.models),
+            parsed.updated_at,
+        )
         self._apply(parsed)
         return True
 

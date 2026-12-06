@@ -22,10 +22,13 @@ to accept data it has never seen:
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 class _OpenStrEnum(str, Enum):
@@ -59,6 +62,12 @@ class _OpenStrEnum(str, Enum):
         # working), while staying out of _member_map_ so iteration and
         # __members__ only ever list the canonical, package-known members.
         cls._value2member_map_[normalized] = pseudo
+        logger.debug(
+            "%s: minting unknown member %r from registry data; this release declares %s.",
+            cls.__name__,
+            normalized,
+            sorted(m.value for m in cls),
+        )
         return pseudo
 
     @classmethod
